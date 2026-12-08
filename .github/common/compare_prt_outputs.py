@@ -24,13 +24,14 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 # ---------------------------------------------------------------------------
 # variant configuration
@@ -727,6 +728,29 @@ def cmd_compare(args):
 # ---------------------------------------------------------------------------
 
 
+def relocate(ws, root):
+    """Make absolute file paths in a simulation's input files relative. Autotests
+    write paths under pytest's temporary directory, which the outputs were copied
+    out of. The test's directory name is the same in both places."""
+    test = ws.relative_to(root).parts[0]
+
+    def relative(m):
+        # splits on either slash, so handles paths from either OS
+        parts = PureWindowsPath(m[2]).parts
+        if test not in parts:
+            return m[0]
+        new = root.joinpath(*parts[parts.index(test) :])
+        return m[1] + Path(os.path.relpath(new, ws)).as_posix()
+
+    for f in ws.iterdir():
+        if f.suffix not in (".fmi", ".oc", ".prp"):
+            continue
+        old = f.read_text()
+        new = re.sub(r"(?i)(\bFILE(?:IN|OUT)\s+)((?:/|[a-z]:)\S+)", relative, old)
+        if new != old:
+            f.write_text(new)
+
+
 def cmd_rerun(args):
     root = Path(args.root)
     mf6 = str(Path(args.mf6).resolve())
@@ -746,6 +770,7 @@ def cmd_rerun(args):
         if any(m in text for m in ("gwf6", "gwt6", "gwe6")):
             log.append(f"SKIP (combined) {nam.parent.relative_to(root)}")
             continue
+        relocate(nam.parent, root)
         try:
             p = subprocess.run(
                 [mf6],
