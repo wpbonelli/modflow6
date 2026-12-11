@@ -213,6 +213,8 @@ Visual Studio installers can be downloaded from the [official website](https://v
 
 These programs can be installed from various sources, including by conda, macports, or from individual sources such as https://www.tug.org/. Details about USGS LaTeX libraries can be seen in addition to linux installs in the CI workflow for the docs (`.github/workflows/docs.yml`).
 
+To preview a LaTeX document without installing LaTeX, run `pixi run build-pdf`, optionally with a path to a `.tex` file relative to the repository root (the default is the Input/Output guide). This uses [tectonic](https://tectonic-typesetting.github.io/), which downloads the TeX packages it needs on first run, and a pinned checkout of the USGS LaTeX libraries. Times New Roman is substituted by a lookalike, so the result is for preview, not release.
+
 ## Get the MODFLOW 6 repository
 
 Fork and clone the MODFLOW 6 repository:

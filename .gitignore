@@ -176,3 +176,6 @@ agent
 subprojects/*/
 subprojects/packagecache/
 subprojects/.wraplock
+
+# usgslatex checkout for local PDF builds
+.usgslatex/

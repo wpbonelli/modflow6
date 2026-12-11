@@ -140,6 +140,7 @@ builddir = "echo _builddir_win-64"
 gcc = { features = ["gcc"], solve-group = "default" }
 rtd = { features = ["rtd"], solve-group = "default" }
 doxygen = { features = ["doxygen"], no-default-feature = true }
+tex = { features = ["tex"], no-default-feature = true }
 gcc-extended-build = { features = ["gcc", "gcc-extended-build"] }
 
 # Features
@@ -177,6 +178,23 @@ graphviz = "*"
 # pixi skips graphviz's post-link script, which registers dot's plugins
 register-dot-plugins = "dot -c"
 doxygen = { cmd = "doxygen", cwd = ".build_rtd_docs", depends-on = ["register-dot-plugins"] }
+
+[feature.tex.dependencies]
+python = "3.13.*"
+tectonic = "*"
+
+[feature.tex.tasks]
+# local preview: Times New Roman is substituted by TeX Gyre Termes
+build-pdf = { cmd = "python distribution/build_pdf.py", depends-on = ["fetch-usgslatex", { task = "run-mf6ivar", environment = "default" }] }
+
+# USGS LaTeX class, styles and fonts, pinned to a commit
+[feature.tex.tasks.fetch-usgslatex]
+env = { USGSLATEX_REV = "b40a0f362f734dabf59ccc742bc066ae10525b6c" }
+cmd = """
+(test -d .usgslatex || git clone -q https://github.com/MODFLOW-ORG/usgslatex .usgslatex) \
+&& (git -C .usgslatex checkout -q $USGSLATEX_REV 2>/dev/null \
+|| (git -C .usgslatex fetch -q origin $USGSLATEX_REV && git -C .usgslatex checkout -q $USGSLATEX_REV))
+"""
 
 [feature.gcc-extended-build]
 platforms = ["linux-64", "osx-arm64"]
