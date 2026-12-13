@@ -709,7 +709,7 @@ contains
     do i = 1, this%bfr%nbudterms
       select case (trim(adjustl(this%bfr%budtxtarray(i))))
       case ('FLOW-JA-FACE')
-        found_flowja = .true.
+        if (this%bfr%imetharray(i) == 1) found_flowja = .true.
       case ('DATA-SPDIS')
         found_dataspdis = .true.
       case ('DATA-SAT')
