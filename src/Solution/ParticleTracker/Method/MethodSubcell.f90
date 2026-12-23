@@ -38,17 +38,19 @@ contains
     real(DP), intent(in) :: tmax
     class(ParticleEventType), pointer :: event
     real(DP) :: lap
+    integer(I4B) :: isc
 
+    isc = particle%itrdomain(LEVEL_SUBFEATURE) + this%cell%defn%isubcell0
     allocate (SubCellExitEventType :: event)
     select type (event)
     type is (SubCellExitEventType)
-      event%isc = particle%itrdomain(LEVEL_SUBFEATURE)
+      event%isc = isc
       event%exit_face = particle%iboundary(LEVEL_SUBFEATURE)
     end select
     call this%events%broadcast(particle, event)
     deallocate (event)
     if (.not. this%checks_exits) return
-    if (this%cycles(particle, particle%itrdomain(LEVEL_SUBFEATURE), &
+    if (this%cycles(particle, isc, &
                     particle%iboundary(LEVEL_SUBFEATURE), tmax, lap)) &
       call this%terminate_loop(particle, lap)
   end subroutine subcellexit

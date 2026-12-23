@@ -7,7 +7,8 @@ A DISU grid used with the PRT Model must meet the following requirements. The si
 \begin{itemize}
 \item The VERTICES and CELL2D blocks must be provided. Cells may share vertices or each have their own, and a cell need not list vertices where its neighbors meet partway along one of its sides.
 \item Each connection must match a cell face. Cells joined by a horizontal connection must share part of an edge, and their elevations must overlap if IHC is 2. Cells joined by a vertical connection must overlap in plan view. There may be a gap between their elevations.
-\item Neighbors along a side of a cell may each share part of its length, but not part of its height. A cell may have only one neighbor above and one below, with the same outline in plan view. Grids in which cells are refined vertically, or refined in plan view in some layers only, are not supported.
+\item Neighbors along a side of a cell may each share part of its length, part of its height, or both. Neighbors one above another on a side must each overlap the cell in elevation, but not each other.
+\item A cell may have only one neighbor above and one below, with the same outline in plan view. Grids refined in plan view in some layers only are not supported.
 \end{itemize}
 
 \noindent DISU grids do not have layers, so the layer number reported for particles is always 1.

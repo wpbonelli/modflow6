@@ -1,0 +1,3 @@
+section = "features"
+subsection = "model"
+description = "The PRT Model now supports DISU grids in which cells are refined vertically, so that a cell has several neighbors one above another on a side, or a neighbor that covers only part of a side's height. Particles enter each neighbor in proportion to its flow."

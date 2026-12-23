@@ -44,7 +44,7 @@ module ParticleModule
     integer(I4B) :: icu !< user cell number
     integer(I4B) :: ilay !< grid layer
     integer(I4B) :: izone !< zone number
-    integer(I4B) :: isc !< subcell number, 0 for a cell exit
+    integer(I4B) :: isc !< subcell number, or for a cell exit, 0 or minus the slab number
     integer(I4B) :: iface !< exit face
     real(DP) :: ttrack !< exit time
   end type ParticleExitType

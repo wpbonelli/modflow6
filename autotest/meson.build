@@ -44,6 +44,7 @@ if test_drive.found()
     'MemoryContainerIterator',
     'MemoryStore',
     'Message',
+    'MethodCellSlab',
     'PseudoInverse',
     'PtrHashTable',
     'SfrCrossSectionUtils',

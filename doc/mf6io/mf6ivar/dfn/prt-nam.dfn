@@ -39,8 +39,8 @@ reader urword
 optional true
 mf6internal isumfaceflows
 developmode true
-longname sum flows on DISU cell faces with several neighbors
-description allow a DISU grid in which a cell face is shared by several neighbors, or partly covered by its neighbors. Flows through the face are summed and treated as uniform over the face.
+longname sum flows on DISU cell tops and bottoms with several neighbors
+description allow a DISU grid in which the top or bottom of a cell is shared by several neighbors, or partly covered by its neighbors. Flows through the face are summed and treated as uniform over the face.
 
 # --------------------- prt nam packages ---------------------
 

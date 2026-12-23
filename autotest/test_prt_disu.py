@@ -4,11 +4,11 @@ Tests particle tracking on DISU grids.
 - Tracks and budgets match those on an equivalent DISV grid. The DISU grids
   number each cell's vertices separately and, where a cell has several
   neighbors along a side, do not list the vertices where neighbors meet.
-- Grids that lack vertices, that join cells which don't touch, or in which a
-  cell face is shared by several neighbors or partly covered are errors.
-- With faces shared by several neighbors allowed, particles keep their
-  elevation between stacked cells and each crossing is counted on the
-  connection crossed.
+- Grids that lack vertices, that join cells which don't touch, in which the
+  top or bottom of a cell is shared by several neighbors or partly covered, or
+  in which neighbors on one side of a cell overlap are errors.
+- Where the neighbors on a side are stacked, particles enter each in proportion
+  to its flow, whichever way the flows go, and keep their elevation.
 - Particles drape and drop to the cell beneath them where a cell has several
   cells below.
 - Flow assigned to a face applies to the face numbered in the input.
@@ -187,7 +187,16 @@ def add_prt(sim, dis, releases, nam_options=(), **prp):
 
 
 def run(
-    ws, targets, gwfdis, gwfargs, prtdis, prtargs, expect=None, files=False, jumps=False
+    ws,
+    targets,
+    gwfdis,
+    gwfargs,
+    prtdis,
+    prtargs,
+    expect=None,
+    files=False,
+    jumps=False,
+    period=(1.0, 1, 1.0),
 ):
     """
     Run GWF and PRT, in one simulation or two. Return the tracks. Tracks
@@ -197,7 +206,7 @@ def run(
 
     def new_sim(path):
         sim = flopy.mf6.MFSimulation(sim_ws=str(path), exe_name=targets["mf6"])
-        flopy.mf6.ModflowTdis(sim, perioddata=[(1.0, 1, 1.0)])
+        flopy.mf6.ModflowTdis(sim, perioddata=[period])
         return sim
 
     sim = new_sim(ws)
@@ -388,7 +397,8 @@ def drop_vertices(dis):
 def get_error_case(kind):
     """Get a DISU grid that PRT rejects, and the error."""
     pair = [(rect(0, 10, 0, 10), 10.0, 0.0), (rect(10, 20, 0, 10), 10.0, 0.0)]
-    shared = "PRT does not support DISU grids in which a cell face is shared"
+    shared = "PRT does not support DISU grids in which the top or bottom of a cell"
+    overlap = "PRT requires cells that share a side of a cell in a DISU grid"
     unmatched = "PRT requires each connection in a DISU grid to match a cell face"
     if kind == "no_vertices":
         return drop_vertices(make_disu(pair)), "PRT requires the VERTICES and CELL2D"
@@ -403,13 +413,18 @@ def get_error_case(kind):
         dis["ihc"] = [0] * dis["nja"]
         dis["top"], dis["bot"] = [10.0, 5.0], [5.0, 0.0]
         return dis, f"{unmatched}."
-    if kind == "stacked":
-        return make_disu(column_cells(), staggered=True), shared
+    if kind == "overlapping":
+        cells = [pair[0], (pair[1][0], 10.0, 4.0), (pair[1][0], 6.0, 0.0)]
+        return make_disu(cells, staggered=True), overlap
+    if kind == "no_overlap":
+        # two cells in a column, both joined to a third by IHC 1
+        cells = [(pair[0][0], 20.0, 10.0), pair[0], (pair[1][0], 20.0, 0.0)]
+        dis = make_disu(cells, staggered=True)
+        dis["ihc"] = [min(i, 1) for i in dis["ihc"]]
+        dis["top"] = [20.0, 10.0, 10.0]
+        return dis, overlap
     if kind == "side_by_side":
         return make_disu(plan_cells()), shared
-    if kind == "part_height":
-        cells = [pair[0], (pair[1][0], 6.0, 0.0)]
-        return make_disu(cells, staggered=True), shared
     if kind == "part_area":
         return make_disu(plan_cells()[:2]), shared
 
@@ -420,9 +435,9 @@ def get_error_case(kind):
         "no_vertices",
         "apart",
         "not_above",
-        "stacked",
+        "overlapping",
+        "no_overlap",
         "side_by_side",
-        "part_height",
         "part_area",
     ],
 )
@@ -440,12 +455,11 @@ def test_grid_errors(function_tmpdir, targets, kind):
     )
 
 
-@pytest.mark.developmode
 @pytest.mark.parametrize("nfine", [2, 5])
 def test_stacked_uniform_flow(function_tmpdir, targets, nfine):
     """
-    Horizontal, uniform flow through a column divided vertically. Flow per
-    unit area is the same everywhere, so summing flows is exact.
+    Horizontal, uniform flow through a column divided vertically. Particles
+    move as if it weren't.
     """
     dis = make_disu(column_cells(nfine), staggered=True)
     last = dis["nodes"] - 1
@@ -459,10 +473,7 @@ def test_stacked_uniform_flow(function_tmpdir, targets, nfine):
         dis,
         {"wel": wel, "chd": chd},
         dis,
-        {
-            "releases": [(0, 2.0, 5.0, z) for z in zs],
-            "nam_options": ["dev_sum_face_flows"],
-        },
+        {"releases": [(0, 2.0, 5.0, z) for z in zs]},
     )
     velocity = q / 100.0 / porosity
     fine = [1 + int((10.0 - z) // (10.0 / nfine)) for z in zs]
@@ -480,6 +491,211 @@ def test_stacked_uniform_flow(function_tmpdir, targets, nfine):
         assert flowja[get_offset(dis, 0, n)] == -count
         assert flowja[get_offset(dis, n, 0)] == count
         assert flowja[get_offset(dis, n, last)] == -count
+
+
+def get_split_case(kind):
+    """
+    A cell with inflow from the west and two cells on its east side, one
+    above the other. If kind is quad or polygon, the west side is divided
+    in two at the midpoint or elsewhere. Returns the grid and the numbers of
+    the cell, its western neighbors and the upper and lower eastern ones.
+    """
+    ysplit = {"quad": 5.0, "polygon": 3.0}.get(kind, 0.0)
+    west = [rect(-10, 0, ysplit, 10)]
+    if ysplit > 0.0:
+        west.append(rect(-10, 0, 0, ysplit))
+    cells = [(p, 10.0, 0.0) for p in west]
+    n = len(cells)
+    cells += [(rect(0, 10, 0, 10), 10.0, 0.0)]
+    cells += [(rect(10, 20, 0, 10), 10.0, 5.0), (rect(10, 20, 0, 10), 5.0, 0.0)]
+    dis = make_disu(cells, staggered=True)
+    # next to no flow between the eastern cells
+    for i, j in [(n + 1, n + 2), (n + 2, n + 1)]:
+        dis["hwva"][get_offset(dis, i, j)] = 1e-9
+    return dis, n, [(i, (p[0][1] - p[2][1]) / 10.0) for i, p in enumerate(west)]
+
+
+def get_boundary_flows(west, upper, lower, qupper, qlower):
+    """Boundary flows such that the eastern cells take the given flows."""
+    q = qupper + qlower
+    wel = [[(i,), q * share, 4] for i, share in west if q != 0.0]
+    wel.append([(upper,), -qupper, 2])
+    return {
+        "wel": {"stress_period_data": wel, "auxiliary": ["iflowface"]},
+        "chd": {
+            "stress_period_data": [[(lower,), 100.0, 2]],
+            "auxiliary": ["iflowface"],
+        },
+        "strt": 100.0,
+    }
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["rect", pytest.param("ternary", marks=pytest.mark.developmode), "quad", "polygon"],
+)
+@pytest.mark.parametrize("qlower", [1.0, 5.0, 9.0])
+def test_stacked_flow_shares(function_tmpdir, targets, kind, qlower):
+    """
+    Uniform inflow to a cell that divides unevenly between two stacked
+    cells. The lower one gets the particles from the bottom of the inflow
+    side up to its share of the flow.
+    """
+    dis, n, west = get_split_case(kind)
+    upper, lower = n + 1, n + 2
+    zs = [qlower + dz for dz in (-0.9, -0.5, -0.02, 0.02, 0.5, 0.9)]
+    trk = run(
+        function_tmpdir,
+        targets,
+        dis,
+        get_boundary_flows(west, upper, lower, 10.0 - qlower, qlower),
+        dis,
+        {
+            "releases": [(n, 1e-9, y, z) for y in (2.0, 5.5) for z in zs],
+            **({"dev_forceternary": True} if kind == "ternary" else {}),
+        },
+    )
+    for irpt, t in trk.groupby("irpt"):
+        z = zs[(irpt - 1) % len(zs)]
+        cells = t.icell.drop_duplicates().tolist()
+        assert cells == [n + 1, (lower if z < qlower else upper) + 1]
+        end = t.iloc[-1]
+        assert np.isclose(end.x, 20.0)
+        # elevation in proportion to the flow below
+        expect = 5.0 * z / qlower
+        if z > qlower:
+            expect = 5.0 + 5.0 * (z - qlower) / (10.0 - qlower)
+        assert np.isclose(end.z, expect, atol=1e-4)
+
+    flowja = get_flowja(function_tmpdir)
+    assert flowja[get_offset(dis, n, lower)] == -6
+    assert flowja[get_offset(dis, n, upper)] == -6
+
+
+@pytest.mark.parametrize("kind", ["rect", "quad", "polygon"])
+def test_stacked_time_steps(function_tmpdir, targets, kind):
+    """Time steps that end while particles are in a slab don't affect tracks."""
+    dis, n, west = get_split_case(kind)
+    ends = []
+    for nstp in (1, 23):
+        trk = run(
+            function_tmpdir / str(nstp),
+            targets,
+            dis,
+            get_boundary_flows(west, n + 1, n + 2, 8.0, 2.0),
+            dis,
+            {
+                "releases": [
+                    (n, 1e-9, y, z) for y in (2.0, 5.5) for z in (1.0, 4.0, 8.0)
+                ]
+            },
+            period=(20.0, nstp, 1.0),
+        )
+        ends.append(trk[trk.ireason != 2].groupby("irpt").last())
+    for col in ["x", "y", "z", "t"]:
+        assert np.allclose(ends[0][col], ends[1][col], atol=1e-5), col
+
+
+@pytest.mark.parametrize("kind", ["rect", "quad", "polygon"])
+@pytest.mark.parametrize("up", [False, True], ids=["down", "up"])
+def test_flow_both_ways_through_one_side(function_tmpdir, targets, kind, up):
+    """
+    Water enters a cell from one of two stacked cells and leaves through the
+    other. The net flow through the side is zero.
+    """
+    dis, n, west = get_split_case(kind)
+    upper, lower = n + 1, n + 2
+    source, sink = (lower, upper) if up else (upper, lower)
+    q = 5.0 if up else -5.0
+    zs = [0.5, 2.5, 4.5] if up else [5.5, 7.5, 9.5]
+    trk = run(
+        function_tmpdir,
+        targets,
+        dis,
+        get_boundary_flows(west, upper, lower, q, -q),
+        dis,
+        {"releases": [(source, 15.0, y, z) for y in (2.0, 5.5) for z in zs]},
+    )
+    for irpt, t in trk.groupby("irpt"):
+        assert t.icell.drop_duplicates().tolist() == [source + 1, n + 1, sink + 1]
+        assert np.isclose(t.iloc[-1].x, 20.0)
+        # flow turns over, so elevations are mirrored about the middle
+        assert np.isclose(t.iloc[-1].z, 10.0 - zs[(irpt - 1) % 3], atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "ternary", [False, pytest.param(True, marks=pytest.mark.developmode)]
+)
+def test_part_height(function_tmpdir, targets, ternary):
+    """
+    A cell whose neighbor covers only the lower part of its side. Flow
+    converges on that part.
+    """
+    cells = [(rect(0, 10, 0, 10), 10.0, 0.0), (rect(10, 20, 0, 10), 6.0, 0.0)]
+    dis = make_disu(cells, staggered=True)
+    zs = [0.5, 3.0, 6.5, 9.5]
+    aux = ["iflowface"]
+    trk = run(
+        function_tmpdir,
+        targets,
+        dis,
+        {
+            "wel": {"stress_period_data": [[(0,), 10.0, 4]], "auxiliary": aux},
+            "chd": {"stress_period_data": [[(1,), 10.0, 2]], "auxiliary": aux},
+        },
+        dis,
+        {
+            "releases": [(0, 1e-9, 5.0, z) for z in zs],
+            **({"dev_forceternary": True} if ternary else {}),
+        },
+    )
+    end = trk.groupby("irpt").last()
+    assert np.allclose(end.x, 20.0)
+    assert np.allclose(end.z, 0.6 * np.array(zs), atol=1e-4)
+
+
+@pytest.mark.parametrize("newton", [False, True], ids=["standard", "newton"])
+def test_stacked_water_table(function_tmpdir, targets, newton):
+    """
+    A partly saturated cell next to two stacked cells. Particles divide
+    between them in proportion to flow, and stay below the water table.
+    """
+    dis, n, _ = get_split_case("rect")
+    upper, lower = n + 1, n + 2
+    chd = [[(0,), 9.0, 4], [(upper,), 8.0, 2], [(lower,), 7.0, 2]]
+
+    def get_gwfargs():
+        return {
+            "chd": {"stress_period_data": chd, "auxiliary": ["iflowface"]},
+            "icelltype": 1,
+            "strt": 9.0,
+            "newton": newton,
+        }
+
+    ws = function_tmpdir
+    run(ws / "flow", targets, dis, get_gwfargs(), dis, {"releases": [(0, -5, 5, 1)]})
+    bud = flopy.utils.CellBudgetFile(ws / "flow" / "gwf.bud")
+    flowja = bud.get_data(text="FLOW-JA-FACE")[0].flatten()
+    head = flopy.utils.HeadFile(ws / "flow" / "gwf.hds").get_data().flatten()[n]
+    qupper = -flowja[get_offset(dis, n, upper)]
+    qlower = -flowja[get_offset(dis, n, lower)]
+    assert 5.0 < head < 10.0
+    assert min(qupper, qlower) > 0.0
+    share = qlower / (qupper + qlower)
+
+    fractions = [0.1, share - 0.02, share + 0.02, 0.95]
+    trk = run(
+        ws / "track",
+        targets,
+        dis,
+        get_gwfargs(),
+        dis,
+        {"releases": [(n, 1e-9, 5.0, f * head) for f in fractions]},
+    )
+    for irpt, cell in enumerate([lower, lower, upper, upper]):
+        t = trk[trk.irpt == irpt + 1]
+        assert t.icell.drop_duplicates().tolist() == [n + 1, cell + 1]
+        assert (t[t.icell == n + 1].z <= head + 1e-9).all()
 
 
 @pytest.mark.developmode

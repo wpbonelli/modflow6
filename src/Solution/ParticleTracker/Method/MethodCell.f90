@@ -20,6 +20,8 @@ module MethodCellModule
   integer(I4B), parameter :: MAX_LAPS = 1000
 
   type, abstract, extends(MethodType) :: MethodCellType
+    logical(LGP), public :: nested = .false. !< whether the method tracks through part of a cell for another cell method
+    integer(I4B), public :: islab = 0 !< slab the particle is in, 0 if the cell is not divided
   contains
     procedure, public :: assess
     procedure, public :: cellexit
@@ -38,6 +40,7 @@ contains
   !! a boundary, nothing happens. Otherwise, raise a cell
   !! exit event. Then, if at a net outflow boundary face,
   !! or top face of a partially saturated cell, terminate.
+  !! If this method is nested, that is up to the outer one.
   !<
   subroutine try_pass(this, particle, nextlevel, advancing, tmax)
     class(MethodCellType), intent(inout) :: this
@@ -62,6 +65,7 @@ contains
 
     ! on a cell face, done advancing. raise an exit event
     advancing = .false.
+    if (this%nested) return
     call this%cellexit(particle, tmax)
     if (.not. particle%advancing) return
 
@@ -80,6 +84,7 @@ contains
   !! Check a number of conditions determining whether to continue
   !! tracking the particle or terminate it, as well as whether to
   !! record any output data as per selected reporting conditions.
+  !! If this method is nested, the outer one does this.
   !<
   subroutine assess(this, particle, cell_defn, tmax)
     ! modules
@@ -96,6 +101,8 @@ contains
     logical(LGP) :: dry_cell, dry_particle, no_exit_face, stop_zone, weak_sink
     integer(I4B) :: i
     real(DP) :: t, t0
+
+    if (this%nested) return
 
     dry_cell = cell_defn%isatstat == SATURATION_DRY
     ! A particle slightly above the saturated top due to
@@ -218,8 +225,9 @@ contains
     end select
     call this%events%broadcast(particle, event)
     deallocate (event)
-    if (this%cycles(particle, 0, particle%iboundary(LEVEL_FEATURE), tmax, &
-                    lap)) call this%terminate_loop(particle, lap)
+    if (this%cycles(particle, -this%islab, &
+                    particle%iboundary(LEVEL_FEATURE), tmax, lap)) &
+      call this%terminate_loop(particle, lap)
   end subroutine cellexit
 
   !> @brief Terminate a particle going round a closed loop of cells or
@@ -250,7 +258,7 @@ contains
     ! dummy
     class(MethodCellType), intent(inout) :: this
     type(ParticleType), pointer, intent(inout) :: particle
-    integer(I4B), intent(in) :: isc !< subcell number, 0 for a cell exit
+    integer(I4B), intent(in) :: isc !< subcell number, or for a cell exit, 0 or minus the slab number
     integer(I4B), intent(in) :: iface !< exit face
     real(DP), intent(in) :: tmax !< end of the time step
     real(DP), intent(out) :: lap !< time since the repeated exit

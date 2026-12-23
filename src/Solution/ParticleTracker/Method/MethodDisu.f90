@@ -9,6 +9,7 @@ module MethodDisuModule
   use MethodCellPollockQuadModule, only: create_method_cell_quad
   use MethodCellTernaryModule, only: create_method_cell_ternary
   use MethodCellPassToBotModule, only: create_method_cell_ptb
+  use MethodCellSlabModule, only: MethodCellSlabType, create_method_cell_slab
   use CellDefnModule, only: CellDefnType, SATURATION_DRY, &
                             SATURATION_WATERTABLE, SATURATION_SATURATED
   use CellPolyModule, only: CellPolyType, create_cell_poly
@@ -33,7 +34,9 @@ module MethodDisuModule
   !!
   !! A link joins a cell face to a connection. A face has several links
   !! if several neighbors share it. A connection has several links if the
-  !! cells share more than one edge.
+  !! cells share more than one edge. A link on a side covers a range of
+  !! elevations, given as fractions of the cell's height. In a partly
+  !! saturated cell these are fractions of the saturated height.
   !<
   type, extends(MethodModelType) :: MethodDisuType
     private
@@ -46,8 +49,11 @@ module MethodDisuModule
     integer(I4B), allocatable :: iface(:) !< cell face of each link
     integer(I4B), allocatable :: inbr(:) !< connection of each link, as an offset from the cell's diagonal
     real(DP), allocatable :: fflow(:) !< fraction of the connection's flow
-    logical(LGP), allocatable :: keepz(:) !< whether particles keep their elevation (size njas)
-    logical(LGP) :: sumfaces = .false. !< whether faces may have several neighbors
+    real(DP), allocatable :: zlink(:, :) !< bottom and top of each link, as fractions of the cell's height
+    logical(LGP) :: sumfaces = .false. !< whether a top or bottom may have several neighbors
+    type(MethodCellSlabType), pointer :: method_cell_slab => null() !< method for cells with sides divided in elevation
+    real(DP), allocatable :: zcut(:) !< bottom of the current cell's lowest slab and top of each slab, as fractions of its height
+    real(DP), allocatable :: sideflow(:, :) !< flow into each slab of the current cell (column) through each side (row)
   contains
     procedure, public :: apply => apply_disu !< apply the DISU tracking method
     procedure, public :: deallocate !< deallocate arrays and scalars
@@ -58,10 +64,13 @@ module MethodDisuModule
     procedure :: load_cell_saturation_status
     procedure :: load_cell_boundary_flows
     procedure :: load_cell_face_flows
+    procedure :: load_cell_no_exit_face
     procedure :: cap_cell_wt_flow
     procedure, private :: add_cell_polygon
     procedure, private :: add_cell_links
-    procedure, private :: check_cell_faces
+    procedure, private :: load_link_extents
+    procedure, private :: load_cell_cuts
+    procedure, private :: check_cell_ends
     procedure, private :: load_cell_properties
     procedure, private :: load_cell_polygon
     procedure, private :: load_cell_neighbors
@@ -93,6 +102,7 @@ contains
     call create_method_cell_quad(method%method_cell_quad)
     call create_method_cell_ternary(method%method_cell_tern)
     call create_method_cell_ptb(method%method_cell_ptb)
+    call create_method_cell_slab(method%method_cell_slab)
   end subroutine create_method_disu
 
   !> @brief Destroy the tracking method
@@ -103,7 +113,7 @@ contains
     if (allocated(this%iavert)) then
       deallocate (this%iavert, this%xvert, this%yvert, this%iedge, &
                   this%fedge, this%ialink, this%iface, this%inbr, &
-                  this%fflow, this%keepz)
+                  this%fflow, this%zlink)
     end if
 
     ! Deallocate owned cell methods
@@ -115,24 +125,26 @@ contains
     deallocate (this%method_cell_tern)
     call this%method_cell_ptb%deallocate()
     deallocate (this%method_cell_ptb)
+    call this%method_cell_slab%deallocate()
+    deallocate (this%method_cell_slab)
   end subroutine deallocate
 
   !> @brief Build tracking polygons and match connections to cell faces.
   !!
-  !! It is an error if a connection matches no face. Unless sumfaces is
-  !! true, it is also an error if a face is shared by several neighbors or
-  !! partly covered by its neighbor.
+  !! It is an error if a connection matches no face, or if neighbors on a
+  !! side overlap. Unless sumfaces is true, it is also an error if a top or
+  !! bottom is shared by several neighbors or partly covered by its neighbor.
   !<
   subroutine load_grid(this, sumfaces, filename)
     ! dummy
     class(MethodDisuType), intent(inout) :: this
-    logical(LGP), intent(in) :: sumfaces !< whether faces may have several neighbors
+    logical(LGP), intent(in) :: sumfaces !< whether a top or bottom may have several neighbors
     character(len=*), intent(in) :: filename !< input file name for errors
     ! local
     integer(I4B) :: ic, nvert, nlink
-    integer(I4B) :: nunmatched, nshared
-    integer(I4B) :: iunmatched(2), ishared
-    logical(LGP) :: shared
+    integer(I4B) :: nunmatched, noverlap, nshared
+    integer(I4B) :: iunmatched(2), ioverlap, ishared
+    logical(LGP) :: overlap, shared
     character(len=LENBIGLINE) :: errmsg
 
     this%sumfaces = sumfaces
@@ -146,12 +158,11 @@ contains
       allocate (this%iface(dis%nja))
       allocate (this%inbr(dis%nja))
       allocate (this%fflow(dis%nja))
-      allocate (this%keepz(dis%njas))
-      this%keepz = .false.
 
       nvert = 0
       nlink = 0
       nunmatched = 0
+      noverlap = 0
       nshared = 0
       this%iavert(1) = 1
       this%ialink(1) = 1
@@ -160,7 +171,16 @@ contains
         this%iavert(ic + 1) = nvert + 1
         call this%add_cell_links(ic, nlink, nunmatched, iunmatched)
         this%ialink(ic + 1) = nlink + 1
-        call this%check_cell_faces(ic, shared)
+      end do
+
+      allocate (this%zlink(2, nlink))
+      do ic = 1, dis%nodes
+        call this%load_link_extents(ic, overlap)
+        if (overlap) then
+          noverlap = noverlap + 1
+          if (noverlap == 1) ioverlap = dis%get_nodeuser(ic)
+        end if
+        call this%check_cell_ends(ic, shared)
         if (shared) then
           nshared = nshared + 1
           if (nshared == 1) ishared = dis%get_nodeuser(ic)
@@ -178,13 +198,19 @@ contains
         iunmatched(2), '.'
       call store_error(errmsg)
     end if
+    if (noverlap > 0) then
+      write (errmsg, '(a,i0,a,i0,a)') &
+        'PRT requires cells that share a side of a cell in a DISU grid, one &
+        &above another, to overlap the cell in elevation but not each other. &
+        &Cells with sides that do not meet this requirement: ', noverlap, &
+        '. The first is cell ', ioverlap, '.'
+      call store_error(errmsg)
+    end if
     if (nshared > 0 .and. .not. sumfaces) then
       write (errmsg, '(a,i0,a,i0,a)') &
-        'PRT does not support DISU grids in which a cell face is shared by &
-        &several neighbors, one above another on a side face or side by side &
-        &on a top or bottom face, or is only partly covered by its neighbor. &
-        &Cells with such faces: ', nshared, '. The first is cell ', &
-        ishared, '.'
+        'PRT does not support DISU grids in which the top or bottom of a cell &
+        &is shared by several neighbors, or is only partly covered by its &
+        &neighbor. Such cells: ', nshared, '. The first is cell ', ishared, '.'
       call store_error(errmsg)
     end if
     if (count_errors() > 0) call store_error_filename(filename)
@@ -324,7 +350,6 @@ contains
         else
           overlaps = .true.
           if (ihc == 2) then
-            this%keepz(dis%con%jas(ipos)) = .true.
             thk = min(dis%top(ic) - dis%bot(ic), dis%top(icn) - dis%bot(icn))
             overlaps = min(dis%top(ic), dis%top(icn)) - &
                        max(dis%bot(ic), dis%bot(icn)) > GEOTOL * thk
@@ -364,17 +389,106 @@ contains
     end associate
   end subroutine add_cell_links
 
-  !> @brief Check whether any of a cell's faces is shared by several
-  !! neighbors or partly covered by its neighbor. Particles crossing
-  !! a side face with several neighbors keep their elevation.
-  subroutine check_cell_faces(this, ic, shared)
+  !> @brief Load the range of elevations covered by each of a cell's links.
+  !!
+  !! GWF disregards elevations if IHC is 1, so a neighbor with no others
+  !! above or below it on the side then covers the full height. Otherwise a
+  !! neighbor covers the elevations at which it overlaps the cell.
+  !<
+  subroutine load_link_extents(this, ic, overlap)
     ! dummy
     class(MethodDisuType), intent(inout) :: this
     integer(I4B), intent(in) :: ic !< cell number (reduced)
-    logical(LGP), intent(out) :: shared !< whether there is such a face
+    logical(LGP), intent(out) :: overlap !< whether neighbors on a side overlap, or don't overlap the cell
+    ! local
+    integer(I4B) :: k, kk, k0, k1, nv, icn, ipos, i, ncuts
+    real(DP), allocatable :: zlink(:, :), cuts(:)
+
+    k0 = this%ialink(ic)
+    k1 = this%ialink(ic + 1) - 1
+    nv = this%iavert(ic + 1) - this%iavert(ic)
+    allocate (zlink(2, k0:k1))
+    allocate (cuts(2 * (k1 - k0 + 1)))
+    zlink(1, :) = DZERO
+    zlink(2, :) = DONE
+    ncuts = 0
+    associate (dis => this%fmi%dis)
+      do k = k0, k1
+        if (this%iface(k) > nv) cycle
+        ipos = dis%con%ia(ic) + this%inbr(k)
+        if (dis%con%ihc(dis%con%jas(ipos)) == 1 .and. &
+            count(this%iface(k0:k1) == this%iface(k)) == 1) cycle
+        icn = dis%con%ja(ipos)
+        zlink(:, k) = ((/dis%bot(icn), dis%top(icn)/) - dis%bot(ic)) / &
+                      (dis%top(ic) - dis%bot(ic))
+        zlink(:, k) = min(max(zlink(:, k), DZERO), DONE)
+        do i = 1, 2
+          call add_cut(cuts, ncuts, zlink(i, k), GEOTOL)
+        end do
+      end do
+    end associate
+
+    ! links that meet within the tolerance begin and end at the same cut
+    do k = k0, k1
+      do i = 1, 2
+        if (zlink(i, k) <= GEOTOL) zlink(i, k) = DZERO
+        if (zlink(i, k) >= DONE - GEOTOL) zlink(i, k) = DONE
+        do kk = 1, ncuts
+          if (abs(zlink(i, k) - cuts(kk)) <= GEOTOL) then
+            zlink(i, k) = cuts(kk)
+            exit
+          end if
+        end do
+      end do
+    end do
+
+    overlap = .false.
+    do k = k0, k1
+      if (this%iface(k) > nv) cycle
+      if (zlink(2, k) <= zlink(1, k)) overlap = .true.
+      do kk = k0, k - 1
+        if (this%iface(kk) /= this%iface(k)) cycle
+        if (min(zlink(2, k), zlink(2, kk)) > &
+            max(zlink(1, k), zlink(1, kk))) overlap = .true.
+      end do
+    end do
+
+    this%zlink(:, k0:k1) = zlink
+  end subroutine load_link_extents
+
+  !> @brief Load the elevations at which a cell is cut into slabs, one
+  !! wherever a link on a side begins or ends. The first and last are the
+  !! bottom and top of the cell.
+  subroutine load_cell_cuts(this, ic)
+    ! dummy
+    class(MethodDisuType), intent(inout) :: this
+    integer(I4B), intent(in) :: ic !< cell number (reduced)
+    ! local
+    integer(I4B) :: k, i, k0, k1, ncuts
+    real(DP), allocatable :: cuts(:)
+
+    k0 = this%ialink(ic)
+    k1 = this%ialink(ic + 1) - 1
+    allocate (cuts(2 * (k1 - k0 + 1)))
+    ncuts = 0
+    do k = k0, k1
+      do i = 1, 2
+        call add_cut(cuts, ncuts, this%zlink(i, k), DZERO)
+      end do
+    end do
+    this%zcut = [DZERO, cuts(1:ncuts), DONE]
+  end subroutine load_cell_cuts
+
+  !> @brief Check whether a cell's top or bottom is shared by several
+  !! neighbors or partly covered by its neighbor.
+  subroutine check_cell_ends(this, ic, shared)
+    ! dummy
+    class(MethodDisuType), intent(inout) :: this
+    integer(I4B), intent(in) :: ic !< cell number (reduced)
+    logical(LGP), intent(out) :: shared !< whether either is
     ! local
     real(DP), allocatable :: poly(:, :), polyn(:, :)
-    integer(I4B) :: k, k0, k1, nv, nvn, icn, isym
+    integer(I4B) :: k, k0, k1, nv, nvn, icn
     real(DP) :: tol, cellarea
 
     shared = .false.
@@ -383,27 +497,19 @@ contains
     nv = this%iavert(ic + 1) - this%iavert(ic)
     call this%load_cell_polygon(ic, poly)
     cellarea = polygon_overlap(poly(:, 1:nv), poly(:, 1:nv))
+    tol = GEOTOL * polygon_size(poly)**2
     associate (dis => this%fmi%dis)
       do k = k0, k1
-        isym = dis%con%jas(dis%con%ia(ic) + this%inbr(k))
+        if (this%iface(k) <= nv) cycle
         icn = dis%con%ja(dis%con%ia(ic) + this%inbr(k))
-        if (count(this%iface(k0:k1) == this%iface(k)) > 1) then
-          shared = .true.
-          if (this%iface(k) <= nv) this%keepz(isym) = .true.
-        else if (this%iface(k) > nv) then
-          call dis%get_polyverts(icn, polyn)
-          nvn = size(polyn, 2)
-          tol = GEOTOL * polygon_size(poly)**2
-          if (polygon_overlap(poly(:, 1:nv), polyn(:, 1:nvn)) < &
-              cellarea - tol) shared = .true.
-        else if (dis%con%ihc(isym) == 2) then
-          tol = GEOTOL * (dis%top(ic) - dis%bot(ic))
-          if (dis%top(icn) < dis%top(ic) - tol .or. &
-              dis%bot(icn) > dis%bot(ic) + tol) shared = .true.
-        end if
+        call dis%get_polyverts(icn, polyn)
+        nvn = size(polyn, 2)
+        if (count(this%iface(k0:k1) == this%iface(k)) > 1 .or. &
+            polygon_overlap(poly(:, 1:nv), polyn(:, 1:nvn)) < &
+            cellarea - tol) shared = .true.
       end do
     end associate
-  end subroutine check_cell_faces
+  end subroutine check_cell_ends
 
   !> @brief Load the cell and the tracking method
   subroutine load_disu(this, particle, next_level, submethod)
@@ -419,7 +525,18 @@ contains
     type is (CellPolyType)
       ic = particle%itrdomain(next_level)
       call this%load_cell_defn(ic, cell%defn)
-      call this%load_cell_method(cell, particle, submethod)
+      if (size(this%sideflow, 2) > 1 .and. &
+          cell%defn%isatstat /= SATURATION_DRY) then
+        call this%method_cell_slab%init( &
+          fmi=this%fmi, &
+          cell=this%cell, &
+          events=this%events, &
+          tracktimes=this%tracktimes)
+        call this%method_cell_slab%set_slabs(this%zcut, this%sideflow)
+        submethod => this%method_cell_slab
+      else
+        call this%load_cell_method(cell, particle, submethod)
+      end if
     end select
   end subroutine load_disu
 
@@ -500,12 +617,13 @@ contains
     real(DP) :: dist
     ! local
     integer(I4B) :: ic
-    real(DP) :: x, y
+    real(DP) :: x, y, z(2)
 
     associate (dis => this%fmi%dis)
       ic = dis%con%ja(dis%con%ia(defn%icell) + this%inbr(k))
       if (this%iface(k) <= defn%npolyverts) then
-        dist = max(DZERO, dis%bot(ic) - particle%z, particle%z - dis%top(ic))
+        z = defn%bot + this%zlink(:, k) * (defn%top - defn%bot)
+        dist = max(DZERO, z(1) - particle%z, particle%z - z(2))
       else
         x = particle%x
         y = particle%y
@@ -546,9 +664,9 @@ contains
   !!
   !! A particle leaving through the top or bottom enters at the next cell's
   !! bottom or top, which closes any gap between the cells. A particle
-  !! leaving through a side keeps its elevation if the connection covers
-  !! only part of either cell's height, otherwise its relative height in
-  !! the saturated part of the cell.
+  !! leaving through a side keeps its relative height in the part of the
+  !! side shared by the cells. Between full cells which overlap in elevation
+  !! there, that keeps its elevation.
   !<
   subroutine load_particle(this, defn, k, particle)
     ! dummy
@@ -557,7 +675,7 @@ contains
     integer(I4B), intent(in) :: k !< link
     type(ParticleType), pointer, intent(inout) :: particle
     ! local
-    integer(I4B) :: ic, kn, m, ipos, inface
+    integer(I4B) :: ic, kn, knin, m, ipos
     real(DP) :: zrel, bot, satthk, dist, distmin
     real(DP) :: p(2), v0(2), v1(2)
     real(DP), allocatable :: poly(:, :)
@@ -572,17 +690,12 @@ contains
         particle%z = dis%top(ic)
       else if (this%iface(k) == defn%npolyverts + 3) then
         particle%z = bot
-      else if (this%keepz(dis%con%jas(ipos))) then
-        particle%z = min(max(particle%z, bot), bot + satthk)
-      else
-        zrel = (particle%z - defn%bot) / (defn%top - defn%bot)
-        particle%z = bot + zrel * satthk
       end if
       if (this%sumfaces .and. this%iface(k) > defn%npolyverts) &
         call move_into_cell(this, ic, particle%x, particle%y)
 
-      ! entry face, the nearest if the cells share several edges
-      inface = 0
+      ! link by which it enters, the nearest if the cells share several edges
+      knin = 0
       distmin = huge(DONE)
       p = (/particle%x, particle%y/)
       call this%load_cell_polygon(ic, poly)
@@ -597,13 +710,22 @@ contains
         end if
         if (dist < distmin) then
           distmin = dist
-          inface = m
+          knin = kn
         end if
       end do
 
+      if (this%iface(k) <= defn%npolyverts) then
+        zrel = (particle%z - defn%bot) / (defn%top - defn%bot)
+        zrel = (zrel - this%zlink(1, k)) / (this%zlink(2, k) - this%zlink(1, k))
+        zrel = min(max(zrel, DZERO), DONE)
+        zrel = this%zlink(1, knin) + &
+               zrel * (this%zlink(2, knin) - this%zlink(1, knin))
+        particle%z = bot + zrel * satthk
+      end if
+
       particle%itrdomain(LEVEL_FEATURE) = ic
       particle%icu = dis%get_nodeuser(ic)
-      particle%iboundary(LEVEL_FEATURE) = inface
+      particle%iboundary(LEVEL_FEATURE) = this%iface(knin)
       particle%itrdomain(LEVEL_SUBFEATURE:) = 0
       particle%iboundary(LEVEL_SUBFEATURE:) = 0
     end associate
@@ -751,20 +873,55 @@ contains
   end subroutine load_cell_boundary_flows
 
   !> @brief Add intercell flows to the cell definition's face flows,
-  !! summed over the neighbors that share each face.
+  !! summed over the neighbors that share each face. Divide flows through
+  !! the sides among the cell's slabs, by height within each link.
+  !! Assumes boundary flows are already loaded.
   subroutine load_cell_face_flows(this, defn)
     ! dummy
     class(MethodDisuType), intent(inout) :: this
     type(CellDefnType), pointer, intent(inout) :: defn
     ! local
-    integer(I4B) :: k, m
+    integer(I4B) :: k, m, i, nv, nslabs
+    real(DP) :: q
+    real(DP), allocatable :: thk(:)
+
+    nv = defn%npolyverts
+    call this%load_cell_cuts(defn%icell)
+    nslabs = size(this%zcut) - 1
+    thk = this%zcut(2:nslabs + 1) - this%zcut(1:nslabs)
+    if (allocated(this%sideflow)) deallocate (this%sideflow)
+    allocate (this%sideflow(nv, nslabs))
+    do i = 1, nslabs
+      this%sideflow(:, i) = defn%faceflow(1:nv) * thk(i)
+    end do
 
     do k = this%ialink(defn%icell), this%ialink(defn%icell + 1) - 1
       m = this%iface(k)
-      defn%faceflow(m) = defn%faceflow(m) + this%get_link_flow(defn, k)
+      q = this%get_link_flow(defn, k)
+      defn%faceflow(m) = defn%faceflow(m) + q
+      if (m > nv) cycle
+      do i = 1, nslabs
+        if (this%zcut(i) < this%zlink(1, k) .or. &
+            this%zcut(i + 1) > this%zlink(2, k)) cycle
+        this%sideflow(m, i) = this%sideflow(m, i) + q * thk(i) / &
+                              (this%zlink(2, k) - this%zlink(1, k))
+      end do
     end do
     defn%faceflow(defn%npolyverts + 1) = defn%faceflow(1)
   end subroutine load_cell_face_flows
+
+  !> @brief Set flag indicating if the cell has any faces with outflow.
+  !! A side may have outflow in one slab and inflow in another.
+  subroutine load_cell_no_exit_face(this, defn)
+    ! dummy
+    class(MethodDisuType), intent(inout) :: this
+    type(CellDefnType), pointer, intent(inout) :: defn
+
+    defn%inoexitface = 1
+    if (any(this%sideflow < DZERO) .or. &
+        defn%get_botflow() < DZERO .or. &
+        defn%get_topflow() < DZERO) defn%inoexitface = 0
+  end subroutine load_cell_no_exit_face
 
   !> @brief Get the flow into the cell through a link.
   !!

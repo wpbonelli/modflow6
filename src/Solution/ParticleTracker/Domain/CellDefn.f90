@@ -44,6 +44,7 @@ module CellDefnModule
     integer(I4B), allocatable, public :: inputface(:) !< lateral face in the grid input containing each lateral face, if they can differ
     real(DP), allocatable, public :: faceflow(:) !< flows that correspond to faces(/vertices)
     real(DP), public :: distflow !< net distributed flow into cell
+    integer(I4B), public :: isubcell0 = 0 !< added to subcell numbers, to tell apart those of a cell's slabs
   contains
     procedure, public :: get_ispv180 !< returns 180-degree indicator for a vertex
     procedure, public :: get_botflow !< returns bottom flow

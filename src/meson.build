@@ -379,6 +379,7 @@ modflow_sources = files(
     'Solution' / 'ParticleTracker' / 'Method' / 'MethodCell.f90',
     'Solution' / 'ParticleTracker' / 'Method' / 'MethodCellPollock.f90',
     'Solution' / 'ParticleTracker' / 'Method' / 'MethodCellPollockQuad.f90',
+    'Solution' / 'ParticleTracker' / 'Method' / 'MethodCellSlab.f90',
     'Solution' / 'ParticleTracker' / 'Method' / 'MethodCellTernary.f90',
     'Solution' / 'ParticleTracker' / 'Method' / 'MethodModel.f90',
     'Solution' / 'ParticleTracker' / 'Method' / 'MethodDis.f90',
